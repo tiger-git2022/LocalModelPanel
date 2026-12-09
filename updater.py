@@ -48,25 +48,38 @@ def _get(url):
 
 # 发版时附带的 update.json，格式和 GitHub 接口返回的发布信息一样。走的是普通下载地址，
 # 不占接口每个 IP 每小时 60 次的额度（同一网络、同一代理出口的设备共用，容易用完，报 403 rate limit exceeded）。
+PROXY_ORIGIN = "https://gh.19890704.xyz"
+PROXY_GITHUB_PREFIX = f"{PROXY_ORIGIN}/github/"
 MANIFEST_URL = f"{RELEASES_URL}/download/update.json"
+PROXY_MANIFEST_URL = f"{PROXY_GITHUB_PREFIX}{REPO}/releases/latest/download/update.json"
+API_URL = f"https://api.github.com/repos/{REPO}/releases/latest"
+PROXY_API_URL = f"{PROXY_ORIGIN}/api/repos/{REPO}/releases/latest"
 
 
-def _latest_release():
+def _fetch_host(manifest_url, api_url):
     """先读 update.json；读不到（比如旧版本发布时还没有这个文件）再问 GitHub 接口。"""
     try:
-        with _get(MANIFEST_URL) as r:
+        with _get(manifest_url) as r:
             return json.load(r)
     except (OSError, ValueError) as manifest_error:
         try:
-            with _get(f"https://api.github.com/repos/{REPO}/releases/latest") as r:
+            with _get(api_url) as r:
                 return json.load(r)
         except (OSError, ValueError) as api_error:
             raise RuntimeError(f"update.json：{manifest_error}；GitHub 接口：{api_error}") from api_error
 
 
+def _latest_release():
+    """优先走自定义反代，失败回退 GitHub 官方。"""
+    try:
+        return _fetch_host(PROXY_MANIFEST_URL, PROXY_API_URL), True
+    except Exception:
+        return _fetch_host(MANIFEST_URL, API_URL), False
+
+
 def check(current):
     """有比 current 新的版本就返回 dict(version, notes, page, url, sha256)，否则返回 None。网络出错时抛异常。"""
-    data = _latest_release()
+    data, used_proxy = _latest_release()
     tag = data.get("tag_name") or ""
     latest, cur = parse(tag), parse(current) or (0, 0, 0)
     if not latest or latest <= cur:
@@ -79,7 +92,11 @@ def check(current):
         for a in data.get("assets") or []:
             if a.get("name") == want:
                 digest = a.get("digest") or ""
-                info["url"] = a.get("browser_download_url")
+                raw_url = a.get("browser_download_url")
+                if used_proxy and isinstance(raw_url, str) and raw_url.startswith("https://github.com/"):
+                    info["url"] = PROXY_GITHUB_PREFIX + raw_url[len("https://github.com/"):]
+                else:
+                    info["url"] = raw_url
                 info["sha256"] = digest[7:].lower() if digest.startswith("sha256:") else None
                 break
     return info
@@ -102,27 +119,39 @@ def can_write_app_dir():
 def download(info, progress=None):
     """下载并校验，返回本地文件路径。progress(百分比) 在下载线程里调用。"""
     url = info["url"]
-    if not url or not url.startswith(f"https://github.com/{REPO}/releases/download/"):
+    direct_prefix = f"https://github.com/{REPO}/releases/download/"
+    proxy_prefix = f"{PROXY_GITHUB_PREFIX}{REPO}/releases/download/"
+    if not url or not (url.startswith(direct_prefix) or url.startswith(proxy_prefix)):
         raise RuntimeError("下载地址不属于项目仓库")
     if not info.get("sha256"):
         raise RuntimeError("缺少 SHA-256 校验值")
     work = Path(tempfile.gettempdir()) / f"LocalModelPanel-update-{info['version']}"
     work.mkdir(parents=True, exist_ok=True)
     target = work / "update.zip"
-    sha = hashlib.sha256()
-    with _get(url) as r, open(target, "wb") as f:
-        total = int(r.headers.get("Content-Length") or 0)
-        done = 0
-        while chunk := r.read(1 << 16):
-            f.write(chunk)
-            sha.update(chunk)
-            done += len(chunk)
-            if progress and total:
-                progress(done * 100 // total)
-    if sha.hexdigest() != info["sha256"]:
-        target.unlink(missing_ok=True)
-        raise RuntimeError("SHA-256 校验失败，下载的文件可能不完整")
-    return target
+    urls = [url]
+    if url.startswith(PROXY_GITHUB_PREFIX):
+        urls.append("https://github.com/" + url[len(PROXY_GITHUB_PREFIX):])
+    last_err = None
+    for candidate in urls:
+        sha = hashlib.sha256()
+        try:
+            with _get(candidate) as r, open(target, "wb") as f:
+                total = int(r.headers.get("Content-Length") or 0)
+                done = 0
+                while chunk := r.read(1 << 16):
+                    f.write(chunk)
+                    sha.update(chunk)
+                    done += len(chunk)
+                    if progress and total:
+                        progress(done * 100 // total)
+            if sha.hexdigest() != info["sha256"]:
+                target.unlink(missing_ok=True)
+                raise RuntimeError("SHA-256 校验失败，下载的文件可能不完整")
+            return target
+        except Exception as e:
+            target.unlink(missing_ok=True)
+            last_err = e
+    raise last_err
 
 
 def start_install(path):
